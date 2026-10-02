@@ -11,21 +11,23 @@ index rebuild never loses user intent.
 import sys
 import time
 
-from typing import Optional
+from typing import Optional, Sequence
 
-from sqlalchemy import delete, select
+from sqlalchemy import bindparam, delete, select, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.config import Config
-from app.db import ensure_conversation_exists
+from app.db import ensure_conversations_exist
 from app.db_search import (
     SearchConversationIndex,
     SearchPartIndex,
     SearchSyncMetadata,
+    deferred_fts_indexing,
+    delete_search_db,
     get_search_session,
     init_search_db,
 )
 from app.db_upstream import (
-    UpstreamMessage,
     UpstreamPart,
     UpstreamSession,
     get_upstream_session,
@@ -65,74 +67,117 @@ def extract_text_from_part(part: UpstreamPart) -> Optional[str]:
     return part.text
 
 
-def sync_conversation(source_db, search_db, upstream_conv: UpstreamSession):
-    """Sync a single upstream conversation and its parts to the search index.
+# Max number of session IDs per batched query (well under SQLite's bound-variable limit).
+SYNC_BATCH_SIZE = 500
+
+# Syncs touching at least this many conversations rebuild the FTS index in one pass
+# instead of maintaining it row by row via triggers. A rebuild costs time proportional
+# to the whole index, so it only pays off for large syncs (and always for full ones).
+FTS_REBUILD_THRESHOLD = 500
+
+# Fetch every indexable text part for a batch of sessions in a single query.
+#
+# The JSON filtering happens inside SQLite (json_extract, implemented in C), so the
+# large tool-call/tool-result payloads that make up most of the upstream DB are never
+# loaded into Python. json_valid() guards keep malformed rows from raising errors;
+# they are skipped, as before.
+_TEXT_PARTS_QUERY = text(
+    """
+    SELECT
+        p.id AS id,
+        m.session_id AS upstream_session_id,
+        m.id AS message_id,
+        json_extract(m.data, '$.role') AS role,
+        json_extract(p.data, '$.text') AS content,
+        p.time_created AS time_created
+    FROM message AS m
+    JOIN part AS p ON p.message_id = m.id
+    WHERE m.session_id IN :session_ids
+      AND (CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') END)
+          IN ('user', 'assistant')
+      AND (CASE WHEN json_valid(p.data) THEN json_extract(p.data, '$.type') END)
+          = 'text'
+    """
+).bindparams(bindparam("session_ids", expanding=True))
+
+
+def _batched(items: Sequence, size: int):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def sync_conversations(
+    source_db, search_db, upstream_convs: Sequence[UpstreamSession]
+) -> int:
+    """Sync a batch of upstream conversations and their parts to the search index.
 
     Args:
         source_db: SQLAlchemy session for the upstream (read-only) database
         search_db: SQLAlchemy session for the search index database
-        upstream_conv: The upstream UpstreamSession record to sync
+        upstream_convs: The upstream UpstreamSession records to sync
+
+    Returns:
+        The number of parts indexed.
     """
-    # Ensure a Conversation row exists in db.py (the canonical root).
-    # This is an insert-or-ignore — user fields (title, slug, archived) are never touched.
-    ensure_conversation_exists(upstream_conv.id)
+    if not upstream_convs:
+        return 0
 
-    # Upsert conversation into the search index (archived state lives in db.py, not here)
-    existing = search_db.get(SearchConversationIndex, upstream_conv.id)
-    if existing:
-        existing.directory = upstream_conv.directory
-        existing.title = upstream_conv.title
-        existing.time_updated = upstream_conv.time_updated
-    else:
-        search_db.add(
-            SearchConversationIndex(
-                id=upstream_conv.id,
-                directory=upstream_conv.directory,
-                title=upstream_conv.title,
-                time_updated=upstream_conv.time_updated,
-            )
-        )
+    # Ensure a Conversation row exists in db.py (the canonical root) for each one.
+    # Insert-or-ignore: user fields (title, slug, archived) are never touched.
+    ensure_conversations_exist(conv.id for conv in upstream_convs)
 
-    # Delete existing parts for this conversation (will be re-indexed)
-    search_db.execute(
-        delete(SearchPartIndex).where(
-            SearchPartIndex.upstream_session_id == upstream_conv.id
-        )
-    )
-
-    # Get all messages and parts for this conversation
-    messages = source_db.scalars(
-        select(UpstreamMessage).where(UpstreamMessage.session_id == upstream_conv.id)
-    ).all()
+    conv_table = SearchConversationIndex.__table__
+    part_table = SearchPartIndex.__table__
 
     parts_indexed = 0
-    for message in messages:
-        role = message.role
-        if role not in ("user", "assistant"):
-            continue
+    for batch in _batched(upstream_convs, SYNC_BATCH_SIZE):
+        session_ids = [conv.id for conv in batch]
 
-        parts = source_db.scalars(
-            select(UpstreamPart).where(UpstreamPart.message_id == message.id)
-        ).all()
+        # Upsert conversations into the search index
+        # (archived state lives in db.py, not here).
+        conv_insert = sqlite_insert(conv_table)
+        search_db.execute(
+            conv_insert.on_conflict_do_update(
+                index_elements=[conv_table.c.id],
+                set_={
+                    "directory": conv_insert.excluded.directory,
+                    "title": conv_insert.excluded.title,
+                    "time_updated": conv_insert.excluded.time_updated,
+                },
+            ),
+            [
+                {
+                    "id": conv.id,
+                    "directory": conv.directory,
+                    "title": conv.title,
+                    "time_updated": conv.time_updated,
+                }
+                for conv in batch
+            ],
+        )
 
-        for part in parts:
-            text_content = extract_text_from_part(part)
-            if not text_content or not text_content.strip():
-                continue
+        # Delete existing parts for these conversations (they are re-indexed below)
+        search_db.execute(
+            delete(part_table).where(part_table.c.upstream_session_id.in_(session_ids))
+        )
 
-            search_db.add(
-                SearchPartIndex(
-                    id=part.id,
-                    upstream_session_id=upstream_conv.id,
-                    message_id=message.id,
-                    role=role,
-                    content=text_content,
-                    time_created=part.time_created,
-                )
-            )
-            parts_indexed += 1
+        rows = [
+            row
+            for row in source_db.execute(
+                _TEXT_PARTS_QUERY, {"session_ids": session_ids}
+            ).mappings()
+            if isinstance(row["content"], str) and row["content"].strip()
+        ]
+        if rows:
+            search_db.execute(part_table.insert(), rows)
+            parts_indexed += len(rows)
 
     return parts_indexed
+
+
+def sync_conversation(source_db, search_db, upstream_conv: UpstreamSession) -> int:
+    """Sync a single upstream conversation and its parts to the search index."""
+    return sync_conversations(source_db, search_db, [upstream_conv])
 
 
 def sync_search_index(force_full: bool = False):
@@ -175,10 +220,17 @@ def sync_search_index(force_full: bool = False):
                 )
                 return
 
-            for upstream_conv in upstream_conversations:
-                parts_count = sync_conversation(source_db, search_db, upstream_conv)
-                conversations_synced += 1
-                parts_indexed += parts_count
+            conversations_synced = len(upstream_conversations)
+            if last_sync is None or conversations_synced >= FTS_REBUILD_THRESHOLD:
+                # Large sync: one FTS rebuild beats per-row trigger maintenance
+                with deferred_fts_indexing(search_db):
+                    parts_indexed = sync_conversations(
+                        source_db, search_db, upstream_conversations
+                    )
+            else:
+                parts_indexed = sync_conversations(
+                    source_db, search_db, upstream_conversations
+                )
 
             # Update sync timestamp to current time (in milliseconds)
             current_time_ms = int(time.time() * 1000)
@@ -199,8 +251,5 @@ def rebuild_search_index():
 
     Archived state is preserved automatically because it lives in db.py, not here.
     """
-
-    if Config.SEARCH_DB_PATH.exists():
-        Config.SEARCH_DB_PATH.unlink()
-
+    delete_search_db()
     sync_search_index(force_full=True)

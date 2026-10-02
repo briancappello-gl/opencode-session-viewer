@@ -8,9 +8,10 @@ This is the "parent" database: it owns all user-intent state including
 archived status (so a search index rebuild never loses that data).
 """
 
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import Boolean, String, UniqueConstraint, create_engine, event, text
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from app.config import Config
@@ -92,6 +93,19 @@ def ensure_conversation_exists(upstream_session_id: str) -> None:
         if db.get(Conversation, upstream_session_id) is None:
             db.add(Conversation(upstream_session_id=upstream_session_id))
             db.commit()
+
+
+def ensure_conversations_exist(upstream_session_ids: Iterable[str]) -> None:
+    """Bulk version of :func:`ensure_conversation_exists`, using a single transaction.
+
+    Existing rows are left untouched (INSERT ... ON CONFLICT DO NOTHING).
+    """
+    rows = [{"upstream_session_id": sid} for sid in upstream_session_ids]
+    if not rows:
+        return
+    with get_db_session() as db:
+        db.execute(sqlite_insert(Conversation).on_conflict_do_nothing(), rows)
+        db.commit()
 
 
 def upsert_conversation(

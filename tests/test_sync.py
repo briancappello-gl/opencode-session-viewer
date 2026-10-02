@@ -5,7 +5,7 @@ search index.
 
 import time
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.db_search import (
     SearchConversationIndex,
@@ -18,6 +18,7 @@ from app.sync import (
     rebuild_search_index,
     set_last_sync_time,
     sync_conversation,
+    sync_conversations,
     sync_search_index,
 )
 
@@ -186,6 +187,81 @@ class TestSyncConversation:
         assert row is not None
         assert row.upstream_session_id == "s6"
 
+    def test_skips_malformed_json(self, upstream_db, main_db, search_db):
+        sess = make_upstream_session(id="s7")
+        bad_msg = make_upstream_message(id="m7-bad", session_id="s7", role="user")
+        bad_msg.data = "{not json"
+        bad_msg_part = make_upstream_part(id="p7-a", message_id="m7-bad", text="x")
+        msg = make_upstream_message(id="m7", session_id="s7", role="user")
+        bad_part = make_upstream_part(id="p7-b", message_id="m7")
+        bad_part.data = "{not json"
+        good_part = make_upstream_part(id="p7-c", message_id="m7", text="good")
+        upstream_db.add_all([sess, bad_msg, bad_msg_part, msg, bad_part, good_part])
+        upstream_db.commit()
+
+        count = sync_conversation(upstream_db, search_db, sess)
+        search_db.commit()
+
+        assert count == 1
+        pi_rows = search_db.scalars(select(SearchPartIndex)).all()
+        assert [r.id for r in pi_rows] == ["p7-c"]
+
+    def test_resync_preserves_archived_state(self, upstream_db, main_db, search_db):
+        from app.db import is_conversation_archived, set_conversation_archived
+
+        sess = make_upstream_session(id="s8")
+        upstream_db.add(sess)
+        upstream_db.commit()
+
+        sync_conversation(upstream_db, search_db, sess)
+        set_conversation_archived("s8", archived=True)
+        sync_conversation(upstream_db, search_db, sess)
+        search_db.commit()
+
+        assert is_conversation_archived("s8") is True
+
+    def test_resync_updates_conversation_metadata(self, upstream_db, main_db, search_db):
+        sess = make_upstream_session(id="s9", title="Before")
+        upstream_db.add(sess)
+        upstream_db.commit()
+        sync_conversation(upstream_db, search_db, sess)
+        search_db.commit()
+
+        sess.title = "After"
+        upstream_db.commit()
+        sync_conversation(upstream_db, search_db, sess)
+        search_db.commit()
+        search_db.expire_all()
+
+        assert search_db.get(SearchConversationIndex, "s9").title == "After"
+
+
+class TestSyncConversationsBatching:
+    def test_spans_multiple_batches(self, upstream_db, main_db, search_db, monkeypatch):
+        monkeypatch.setattr("app.sync.SYNC_BATCH_SIZE", 2)
+
+        sessions = []
+        for i in range(5):
+            sess = make_upstream_session(id=f"b{i}", title=f"Batch {i}")
+            msg = make_upstream_message(id=f"bm{i}", session_id=f"b{i}", role="user")
+            part = make_upstream_part(id=f"bp{i}", message_id=f"bm{i}", text=f"t{i}")
+            upstream_db.add_all([sess, msg, part])
+            sessions.append(sess)
+        upstream_db.commit()
+
+        count = sync_conversations(upstream_db, search_db, sessions)
+        search_db.commit()
+
+        assert count == 5
+        assert len(search_db.scalars(select(SearchConversationIndex)).all()) == 5
+        parts = search_db.scalars(select(SearchPartIndex)).all()
+        assert {(p.id, p.upstream_session_id) for p in parts} == {
+            (f"bp{i}", f"b{i}") for i in range(5)
+        }
+
+    def test_empty_input_is_noop(self, upstream_db, main_db, search_db):
+        assert sync_conversations(upstream_db, search_db, []) == 0
+
 
 # ---------------------------------------------------------------------------
 # sync_search_index (integration)
@@ -283,3 +359,120 @@ class TestRebuildSearchIndex:
                 )
             ).all()
             assert len(pi_rows) == 1
+
+    def test_rebuild_only_touches_configured_paths(
+        self, upstream_db, main_db, search_db, patched_config
+    ):
+        """Regression: rebuild must act on the (patched) Config path, never the real one."""
+        from app.config import Config
+
+        assert Config.SEARCH_DB_PATH == patched_config["search_db_path"]
+        rebuild_search_index()
+        assert patched_config["search_db_path"].exists()
+
+    def test_delete_search_db_removes_sidecar_files(
+        self, upstream_db, main_db, search_db, patched_config
+    ):
+        from app.db_search import delete_search_db
+
+        sync_search_index()
+        db_path = patched_config["search_db_path"]
+        search_db.close()
+
+        delete_search_db()
+
+        assert not db_path.exists()
+        assert not db_path.with_name(db_path.name + "-wal").exists()
+        assert not db_path.with_name(db_path.name + "-shm").exists()
+
+
+# ---------------------------------------------------------------------------
+# FTS maintenance (per-row triggers vs. deferred bulk rebuild)
+# ---------------------------------------------------------------------------
+
+
+def _fts_match_ids(search_db, term: str) -> set[str]:
+    rows = search_db.execute(
+        text(
+            "SELECT pi.id FROM part_fts JOIN part_index pi ON pi.rowid = part_fts.rowid "
+            "WHERE part_fts MATCH :term"
+        ),
+        {"term": term},
+    )
+    return {r[0] for r in rows}
+
+
+def _trigger_names(search_db) -> set[str]:
+    rows = search_db.execute(text("SELECT name FROM sqlite_master WHERE type='trigger'"))
+    return {r[0] for r in rows}
+
+
+EXPECTED_TRIGGERS = {"part_index_ai", "part_index_ad", "part_index_au"}
+
+
+class TestFtsMaintenance:
+    def _add_session(self, upstream_db, sid, word, time_updated=1_700_000_001_000):
+        upstream_db.add_all(
+            [
+                make_upstream_session(id=sid, time_updated=time_updated),
+                make_upstream_message(id=f"{sid}-m", session_id=sid, role="user"),
+                make_upstream_part(id=f"{sid}-p", message_id=f"{sid}-m", text=word),
+            ]
+        )
+        upstream_db.commit()
+
+    def test_full_sync_is_searchable_and_restores_triggers(
+        self, upstream_db, main_db, search_db, patched_config
+    ):
+        self._add_session(upstream_db, "fts-1", "pineapple")
+
+        sync_search_index()  # full sync -> deferred FTS rebuild
+
+        assert _fts_match_ids(search_db, "pineapple") == {"fts-1-p"}
+        assert _trigger_names(search_db) == EXPECTED_TRIGGERS
+
+    def test_incremental_resync_after_full_sync_keeps_fts_consistent(
+        self, upstream_db, main_db, search_db, patched_config, monkeypatch
+    ):
+        self._add_session(upstream_db, "fts-2", "mango")
+        sync_search_index()
+
+        # Edit the part upstream and bump the session so the incremental sync sees it
+        part = upstream_db.get(type(make_upstream_part()), "fts-2-p")
+        part.data = '{"type": "text", "text": "papaya"}'
+        sess = upstream_db.get(type(make_upstream_session()), "fts-2")
+        sess.time_updated = int(time.time() * 1000) + 60_000
+        upstream_db.commit()
+
+        sync_search_index()  # small incremental sync -> per-row triggers
+
+        assert _fts_match_ids(search_db, "papaya") == {"fts-2-p"}
+        assert _fts_match_ids(search_db, "mango") == set()
+
+    def test_large_incremental_sync_uses_rebuild(
+        self, upstream_db, main_db, search_db, patched_config, monkeypatch
+    ):
+        self._add_session(upstream_db, "fts-3", "kiwi")
+        sync_search_index()
+
+        monkeypatch.setattr("app.sync.FTS_REBUILD_THRESHOLD", 1)
+        self._add_session(
+            upstream_db, "fts-4", "lychee", time_updated=int(time.time() * 1000) + 60_000
+        )
+        sync_search_index()
+
+        assert _fts_match_ids(search_db, "kiwi") == {"fts-3-p"}
+        assert _fts_match_ids(search_db, "lychee") == {"fts-4-p"}
+        assert _trigger_names(search_db) == EXPECTED_TRIGGERS
+
+    def test_init_search_db_restores_missing_triggers(self, search_db, patched_config):
+        from app.db_search import init_search_db
+
+        for name in EXPECTED_TRIGGERS:
+            search_db.execute(text(f"DROP TRIGGER {name}"))
+        search_db.commit()
+        assert _trigger_names(search_db) == set()
+
+        init_search_db()
+
+        assert _trigger_names(search_db) == EXPECTED_TRIGGERS

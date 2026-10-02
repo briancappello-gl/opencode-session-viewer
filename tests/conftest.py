@@ -27,6 +27,7 @@ import app.db as db_module
 import app.db_search as db_search_module
 import app.db_upstream as db_upstream_module
 
+from app.config import Config
 from app.db import Base, Conversation
 from app.db_search import SearchBase, SearchConversationIndex, SearchPartIndex
 from app.db_upstream import UpstreamBase, UpstreamMessage, UpstreamPart, UpstreamSession
@@ -119,12 +120,19 @@ def _init_fts5(engine):
 @pytest.fixture()
 def patched_config(tmp_path: Path, monkeypatch):
     """
-    Swap each module's ``_engine`` for one pointing at a temp SQLite file.
+    Swap each module's ``_engine`` for one pointing at a temp SQLite file, and
+    point the ``Config`` paths at the same temp files (code like
+    ``rebuild_search_index`` acts on the paths directly, e.g. deleting the file).
     Restores the originals on teardown via monkeypatch.
     """
     main_engine = _make_main_engine(tmp_path / "main.db")
     search_engine = _make_search_engine(tmp_path / "search_index.db")
     upstream_engine = _make_upstream_engine(tmp_path / "opencode.db")
+
+    monkeypatch.setattr(Config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(Config, "MAIN_DB_PATH", tmp_path / "main.db")
+    monkeypatch.setattr(Config, "SEARCH_DB_PATH", tmp_path / "search_index.db")
+    monkeypatch.setattr(Config, "OPENCODE_DB_PATH", tmp_path / "opencode.db")
 
     monkeypatch.setattr(db_module, "_engine", main_engine)
     monkeypatch.setattr(db_search_module, "_engine", search_engine)
